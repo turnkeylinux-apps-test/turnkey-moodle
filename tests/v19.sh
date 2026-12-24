@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# v19.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 19.0 - 2026-10-10 13-06-02
+# v19.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 19.0 - 2026-12-24 09-18-28
 
 result=${TKL_TEST_RESULT:?}
 password=${TKL_TEST_APP_PASS:?}
@@ -41,7 +41,7 @@ grep -Eq 'login/logout\.php\?sesskey=[[:alnum:]]+' "$work/dashboard.html"
 runuser -u www-data -- test ! -w "$pubroot/index.php"
 runuser -u www-data -- test ! -w "$MOODLE_PATH/config.php"
 runuser -u www-data -- test ! -w "$MOODLE_PATH/theme"
-# .git is root only (tkl-set-moodle-perms 26.10)
+# .git is root only (tkl-set-moodle-perms 26.12)
 git_head="$MOODLE_PATH/.git/HEAD"
 test -f "$git_head"
 runuser -u www-data -- test ! -r "$git_head"
@@ -52,10 +52,13 @@ for script in tkl-lamp74-to-lamp81 tkl-lamp81-to-lamp tkl-moodle-upgrade; do
     "/usr/local/bin/$script" --help >/dev/null
 done
 /usr/local/bin/tkl-set-moodle-perms --dry-run >"$work/perms-dry-run.txt"
-grep -Fq 'root-owned code' "$work/perms-dry-run.txt"
+grep -Fq 'DRY-RUN complete: nothing was changed' "$work/perms-dry-run.txt"
 test "$(runuser -u www-data -- php "$MOODLE_PATH/admin/cli/cfg.php" \
     --name=noreplyaddress --no-eol)" = noreply@example.com
-runuser -u www-data -- php "$MOODLE_PATH/admin/cli/cron.php" --keep-alive=0
+# --keep-alive exists only from Moodle 4.2 on
+cron=("$MOODLE_PATH/admin/cli/cron.php")
+if grep -q "'keep-alive'" "${cron[0]}"; then cron+=(--keep-alive=0); fi
+runuser -u www-data -- php "${cron[@]}"
 
 release=$(sed -n "s/^\$release *= *'\([^']*\)'.*/\1/p" \
     "$pubroot/version.php")

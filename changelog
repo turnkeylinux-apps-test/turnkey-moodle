@@ -8,6 +8,9 @@ turnkey-moodle405up-beta-19.0 (1) turnkey; urgency=low
     local MOODLE_400_STABLE branch tracking origin. PHP 7.4 from sury.org
     (lamp74, PHP_VERSION=7.4).
 
+  * First boot: 'cron.php --keep-alive=0' is used only if Moodle supports it
+    (4.2 and later); on 4.0 and 4.1 the unknown option stopped the inithooks.
+
   * Upgradable: independent upgrade helpers next to tkl-set-moodle-perms;
     they never call each other, they are run one at a time in the order given
     in UPGRADE.md:
@@ -28,6 +31,11 @@ turnkey-moodle405up-beta-19.0 (1) turnkey; urgency=low
   * tkl-set-moodle-perms called with the parametrized paths (-mp/-md) at
     build time.
 
+  * tkl-set-moodle-perms 26.12: adapts to the code layout, with or without
+    'public/' (Moodle 5.1+): config.php, vendor/ and .git are always covered,
+    and --semi-harden finds the plugin directories; plugin type list aligned
+    with Moodle core from 4.0 to 5.3.
+
   * tkl-set-moodle-perms 26.10: every .git (core and plugins installed with
     Git) is left out of the recursive changes and set to root:root 0700, so
     the web service cannot read it even without the web server rules that
@@ -39,7 +47,7 @@ turnkey-moodle405up-beta-19.0 (1) turnkey; urgency=low
 
   * Moodle source code obtained exactly as per Moodle docs "Git for
     Administrators" (https://docs.moodle.org/en/Git_for_Administrators):
-    git clone from git://git.moodle.org/moodle.git, with a local stable
+    git clone from https://github.com/moodle/moodle.git, with a local stable
     branch tracking origin, so the site can later be updated with "git pull".
 
   * Installation paths parametrized (MOODLE_PATH, MOODLE_DATA_PATH); the
