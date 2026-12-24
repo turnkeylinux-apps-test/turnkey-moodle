@@ -1,6 +1,56 @@
-turnkey-moodle-19.0 (1) turnkey; urgency=low
+turnkey-moodle45up-beta-19.0 (1) turnkey; urgency=low
 
-  * Update Moodle to latest upstream; v5.2.2+.
+  * Appliance name set to 'moodle45up-beta' (lowercase letters, digits and hyphens
+    only), as required by buildtasks (iso-release, bt-container,
+    parse-appname-version). 'beta': personal build, not an official release.
+
+  * Install Moodle 4.5 from MOODLE_405_STABLE. PHP 8.1 from sury.org
+    (lamp81, PHP_VERSION=8.1).
+
+  * Upgradable: independent upgrade helpers next to tkl-set-moodle-perms;
+    they never call each other, they are run one at a time in the order given
+    in UPGRADE.md:
+    - tkl-lamp81-to-lamp: PHP 8.1 -> Debian default PHP, sury.org disabled;
+      stops if the installed Moodle cannot reach MOODLE_503_STABLE (the
+      Moodle to arrive at, supporting the Debian PHP), i.e. older than 4.4.
+    - tkl-moodle-upgrade [MOODLE_xxx_STABLE]: Moodle upgrade with Git as per
+      "Git for Administrators" (git pull, or git branch --track + checkout),
+      after checking PHP and upgrade-path compatibility; handles permissions,
+      the public/ vhost (5.1+) and admin/cli/upgrade.php. Maintenance mode is
+      left to the administrator (see UPGRADE.md).
+    The PHP helpers install the equivalent packages, move Apache and the CLI
+    to the new PHP, carry over the php.ini settings and purge every other
+    PHP version.
+
+  * tkl-set-moodle-perms called with the parametrized paths (-mp/-md) at
+    build time.
+
+  * tkl-set-moodle-perms 26.10: every .git (core and plugins installed with
+    Git) is left out of the recursive changes and set to root:root 0700, so
+    the web service cannot read it even without the web server rules that
+    hide dot files (Git is run as root, which is not affected).
+
+  * Use php8.1-mysql instead of php-mysql: on Debian 13/Trixie TurnKey no
+    longer builds the dummy php-mysql package, so php-mysql pulled in the
+    Debian php8.4-mysql.
+
+  * Moodle source code obtained exactly as per Moodle docs "Git for
+    Administrators" (https://docs.moodle.org/en/Git_for_Administrators):
+    git clone from git://git.moodle.org/moodle.git, with a local stable
+    branch tracking origin, so the site can later be updated with "git pull".
+
+  * Installation paths parametrized (MOODLE_PATH, MOODLE_DATA_PATH); the
+    build aborts if MOODLE_PATH already exists before cloning.
+
+  * Apache vhost adapted automatically to the Moodle release: Moodle >= 5.1
+    serves 'public/', older releases serve MOODLE_PATH itself.
+
+  * Installation paths, release and commit recorded at build time in
+    /etc/turnkey-moodle-release; the QA test checks the installed code
+    against it (no hardcoded commit or paths).
+
+  * Build-time MariaDB client calls use --skip-ssl (local unix socket only),
+    avoiding "certificate is not yet valid" TLS errors with MariaDB 11.x.
 
   * Install Moodle via git clone (as per Moodle recommendation), 'moosh'
     removed.
