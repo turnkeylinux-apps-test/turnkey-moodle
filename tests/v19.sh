@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-# v19.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 19.0 - 2026-12-24 09-18-28
+# v19.sh by Daniele Lolli (UncleDan) feat. Claude AI - Release 19.1.1 - 2026-12-24 10-56-28
 
 result=${TKL_TEST_RESULT:?}
 password=${TKL_TEST_APP_PASS:?}
@@ -47,10 +47,6 @@ test -f "$git_head"
 runuser -u www-data -- test ! -r "$git_head"
 runuser -u www-data -- touch "$MOODLE_DATA_PATH/.tkl-v19-write-test"
 runuser -u www-data -- rm "$MOODLE_DATA_PATH/.tkl-v19-write-test"
-# upgrade helpers shipped with the appliance
-for script in tkl-lamp74-to-lamp81 tkl-lamp81-to-lamp tkl-moodle-upgrade; do
-    "/usr/local/bin/$script" --help >/dev/null
-done
 /usr/local/bin/tkl-set-moodle-perms --dry-run >"$work/perms-dry-run.txt"
 grep -Fq 'DRY-RUN complete: nothing was changed' "$work/perms-dry-run.txt"
 test "$(runuser -u www-data -- php "$MOODLE_PATH/admin/cli/cfg.php" \
@@ -63,22 +59,31 @@ runuser -u www-data -- php "${cron[@]}"
 release=$(sed -n "s/^\$release *= *'\([^']*\)'.*/\1/p" \
     "$pubroot/version.php")
 test -n "$release"
-# expected tag/branch/commit (loaded above)
+# expected branch/commit (loaded above)
 test -n "$MOODLE_BRANCH" && test -n "$MOODLE_COMMIT"
 branch=$MOODLE_BRANCH
 commit=$(git -C "$MOODLE_PATH" rev-parse HEAD)
 test "$commit" = "$MOODLE_COMMIT"
-# local branch checked out and tracking the upstream stable branch
-test "$(git -C "$MOODLE_PATH" symbolic-ref --short HEAD)" = "$branch"
-test "$(git -C "$MOODLE_PATH" rev-parse --abbrev-ref '@{upstream}')" = \
-    "origin/$branch"
-# version.php must belong to the same branch (MOODLE_400_STABLE => '400')
+if [ -n "$MOODLE_TAG" ]; then
+    # installed from tag: HEAD and version.php are exactly that release
+    source="tag $MOODLE_TAG"
+    test "$(git -C "$MOODLE_PATH" rev-parse "refs/tags/$MOODLE_TAG^{commit}")" = \
+        "$commit"
+    [ "v${release%% *}" = "$MOODLE_TAG" ] || [ "v${release%% *}.0" = "$MOODLE_TAG" ]
+else
+    # installed from branch: checked out and tracking the upstream branch
+    source="branch $branch"
+    test "$(git -C "$MOODLE_PATH" symbolic-ref --short HEAD)" = "$branch"
+    test "$(git -C "$MOODLE_PATH" rev-parse --abbrev-ref '@{upstream}')" = \
+        "origin/$branch"
+fi
+# no local changes to the code (vendor/ and config.php are ignored)
+test -z "$(git -C "$MOODLE_PATH" status --porcelain)"
+# Composer dependencies are installed when Moodle has the public/ layout
+[ "$pubroot" = "$MOODLE_PATH" ] || test -f "$MOODLE_PATH/vendor/autoload.php"
+# version.php must belong to the same branch (MOODLE_503_STABLE => '503')
 vbranch=$(sed -n "s/^\$branch *= *'\([0-9]*\)'.*/\1/p" "$pubroot/version.php")
 test "MOODLE_${vbranch}_STABLE" = "$branch"
-# installed code is exactly the release tag (e.g. v4.0.5 => "4.0.5 (Build: ...)")
-tag=$MOODLE_TAG
-test "$(git -C "$MOODLE_PATH" rev-parse "${tag}^{commit}")" = "$commit"
-test "${release%% *}" = "$MOODLE_VERSION"
 systemctl restart mariadb.service apache2.service
 curl "${curl_args[@]}" -L -b "$work/cookies" "$base/my/" \
     >"$work/dashboard-after-restart.html"
@@ -87,11 +92,11 @@ grep -Eq 'login/logout\.php\?sesskey=[[:alnum:]]+' \
 ! grep -F -- "$password" /var/log/inithooks.log
 
 cat >"$result" <<EOF
-package_source=official Moodle tag $tag on $branch (git clone) commit $commit
+package_source=official Moodle $source (git clone) commit $commit
 installed_version=$release
 runtime_checks=Apache and MariaDB services, firstboot completion, HTTPS admin login, dashboard session across restart, cron, ownership helper and boundaries, password log hygiene
-updater_command=supervised git pull on $branch followed by tkl-set-moodle-perms --fix
+updater_command=one numbered script per step (tkl-upgrade-1-moodle41 ... tkl-upgrade-6-php-debian, tkl-upgrade-minor), new release in its own directory, order and checks in /root/UPGRADE-ROADMAP.txt
 updater_result=installed commit unchanged during QA
-updater_channel=official Moodle $branch branch
-integrity_evidence=installed Git HEAD $commit matches tag $tag on $branch tracking origin/$branch
+updater_channel=official Moodle $source
+integrity_evidence=installed Git HEAD $commit matches $source
 EOF

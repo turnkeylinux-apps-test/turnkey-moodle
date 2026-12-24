@@ -1,0 +1,152 @@
+#!/bin/bash
+# tkl-upgrade-check by Daniele Lolli (UncleDan) feat. Claude AI - Release 1.0 - 2026-12-24 10-52-57
+#
+# Checks to pass between one step and the next of the Moodle/PHP upgrade path
+# (see /root/UPGRADE-ROADMAP.txt). READ ONLY: it changes nothing.
+#
+# Exit code: 0 = no errors, 1 = at least one [FAIL]
+
+set -uo pipefail
+
+RELEASE_FILE=/etc/turnkey-moodle-release
+VHOST=/etc/apache2/sites-available/moodle.conf
+CRON_FILE=/etc/cron.d/moodle
+FAILED=0
+
+case "${1:-}" in
+    '') ;;
+    -h|--help) echo "Usage: $(basename "$0")   (read only, see /root/UPGRADE-ROADMAP.txt)"; exit 0 ;;
+    *) echo "Usage: $(basename "$0")" >&2; exit 1 ;;
+esac
+[ "$(id -u)" -eq 0 ] || { echo "FATAL: must be run as root" >&2; exit 1; }
+
+ok()   { echo "[ OK ] $*"; }
+warn() { echo "[WARN] $*"; }
+fail() { echo "[FAIL] $*"; FAILED=1; }
+check() {  # check "description" command...
+    local d=$1; shift
+    if "$@" >/dev/null 2>&1; then ok "$d"; else fail "$d"; fi
+}
+as_web() { (cd /; runuser -u www-data -- "$@"); }
+
+MOODLE_PATH=$(sed -n 's/^MOODLE_PATH=//p' "$RELEASE_FILE")
+DATA_PATH=$(sed -n 's/^MOODLE_DATA_PATH=//p' "$RELEASE_FILE")
+TAG=$(sed -n 's/^MOODLE_TAG=//p' "$RELEASE_FILE")
+WEB=$MOODLE_PATH
+[ -f "$MOODLE_PATH/public/version.php" ] && WEB=$MOODLE_PATH/public
+RELEASE=$(sed -nE "s/^\\\$release *= *'([0-9.]+).*/\1/p" "$WEB/version.php")
+SERIES=$(cut -d. -f1,2 <<<"$RELEASE")
+CODE_VERSION=$(sed -nE 's/^\$version *= *([0-9.]+);.*/\1/p' "$WEB/version.php")
+PHP_V=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
+echo "Moodle $RELEASE in $MOODLE_PATH, PHP $PHP_V"
+echo
+
+# --- code and paths
+if [ -n "$TAG" ]; then
+    check "code is the release tag $TAG" \
+        test "$(git -C "$MOODLE_PATH" rev-parse HEAD)" \
+           = "$(git -C "$MOODLE_PATH" rev-parse "refs/tags/$TAG^{commit}")"
+fi
+check "virtual host serves $WEB" \
+    test "$(awk '$1=="DocumentRoot" {sub("/$","",$2); print $2}' "$VHOST" | sort -u)" = "$WEB"
+check "cron runs $MOODLE_PATH/admin/cli/cron.php" \
+    grep -q " $MOODLE_PATH/admin/cli/cron.php" "$CRON_FILE"
+check "Apache configuration is valid" apache2ctl configtest
+
+# --- PHP
+case "$SERIES" in   # versions supported by Moodle (first and last one)
+    4.0) range="7.3 8.0" ;;  4.1) range="7.4 8.1" ;;
+    4.4|4.5) range="8.1 8.3" ;;  5.3) range="8.3 8.4" ;;
+    *) range= ;;
+esac
+if [ -n "$range" ]; then
+    check "PHP $PHP_V is supported by Moodle $SERIES (${range/ / to })" \
+        eval "dpkg --compare-versions $PHP_V ge ${range% *} && dpkg --compare-versions $PHP_V le ${range#* }"
+fi
+check "Apache uses the same PHP $PHP_V" test -e "/etc/apache2/mods-enabled/php$PHP_V.load"
+others=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'php[0-9]*' 'libapache2-mod-php[0-9]*' 2>/dev/null \
+    | awk '$1=="ii" {print $2}' | grep -E '^(libapache2-mod-)?php[0-9]' \
+    | grep -vE "php${PHP_V//./\\.}(-|$)" | tr '\n' ' ')
+check "no other PHP version is installed${others:+: $others}" test -z "$others"
+check "max_input_vars is 5000 or more" \
+    test "$(php -r 'echo ini_get("max_input_vars");')" -ge 5000
+if [ ! -f /etc/apt/preferences.d/php-sury.pref ]; then
+    sury=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' \
+        | awk '$1=="ii" && $3 ~ /debsuryorg|\+0~[0-9]+/ {print $2}' | tr '\n' ' ')
+    check "no package from sury.org is left${sury:+: $sury}" test -z "$sury"
+    check "sury.org repository is disabled" \
+        eval "! apt-cache policy | grep -q 'packages\.sury\.org'"
+fi
+
+if [ "$SERIES" = 5.3 ] && [ "$PHP_V" != 8.3 ]; then
+    check "sury.org pinning is removed" test ! -f /etc/apt/preferences.d/php-sury.pref
+fi
+
+# --- database
+DB_VERSION=$(as_web php "$MOODLE_PATH/admin/cli/cfg.php" --name=version 2>/dev/null)
+check "database version $DB_VERSION = code version $CODE_VERSION" \
+    php -r 'exit((float)$argv[1] == (float)$argv[2] ? 0 : 1);' -- "${DB_VERSION:-0}" "$CODE_VERSION"
+check "database structure matches the code" \
+    as_web php "$MOODLE_PATH/admin/cli/check_database_schema.php"
+gone=$(as_web php -r '
+    define("CLI_SCRIPT", true);
+    require($argv[1] . "/config.php");
+    foreach (core_plugin_manager::instance()->get_plugins() as $plugins) {
+        foreach ($plugins as $p) {
+            if ($p->get_status() === core_plugin_manager::PLUGIN_STATUS_MISSING) {
+                echo $p->component, " ";
+            }
+        }
+    }' -- "$MOODLE_PATH" 2>/dev/null)
+if [ -n "$gone" ]; then
+    warn "plugins in the database without code on disk: $gone"
+else
+    ok "every plugin in the database has its code on disk"
+fi
+
+# --- permissions
+check "config.php is root:www-data 640" \
+    test "$(stat -c '%U:%G %a' "$MOODLE_PATH/config.php")" = "root:www-data 640"
+check ".git is readable by root only" \
+    test "$(stat -c '%U:%G %a' "$MOODLE_PATH/.git")" = "root:root 700"
+check "data directory is www-data:www-data 750" \
+    test "$(stat -c '%U:%G %a' "$DATA_PATH")" = "www-data:www-data 750"
+
+# --- site
+http() { curl -ks --noproxy '*' -o /dev/null -w '%{http_code}' "https://127.0.0.1$1"; }
+if [ -f "$DATA_PATH/climaintenance.html" ]; then
+    warn "maintenance mode is ON: disable it and run this check again"
+else
+    ok "maintenance mode is OFF"
+    check "login page answers (HTTP 200)" test "$(http /login/index.php)" = 200
+    # shellcheck disable=SC2034  # used by eval
+    page=$(curl -ks --noproxy '*' https://127.0.0.1/login/index.php)
+    check "login page is complete and without PHP errors" \
+        eval '[[ $page == *theme/styles.php* && ! $page =~ \<b\>(Warning|Deprecated|Fatal\ error) ]]'
+    last=$(as_web php "$MOODLE_PATH/admin/cli/cfg.php" --component=tool_task --name=lastcronstart 2>/dev/null)
+    age=$(( $(date +%s) - ${last:-0} ))
+    if [ "$age" -le 600 ]; then
+        ok "cron has run in the last 10 minutes"
+    else
+        warn "cron has not run in the last 10 minutes: wait some minutes and check again"
+    fi
+fi
+
+# --- next step
+echo
+case "$SERIES/$PHP_V" in
+    4.0/7.4) next="step 1, tkl-upgrade-1-moodle41" ;;
+    4.1/7.4) next="step 2, tkl-upgrade-2-php81" ;;
+    4.1/8.1) next="step 3, tkl-upgrade-3-moodle45" ;;
+    4.5/8.1) next="step 4, tkl-upgrade-4-php83" ;;
+    4.5/8.3) next="step 5, tkl-upgrade-5-moodle53" ;;
+    5.3/8.3) next="step 6, tkl-upgrade-6-php-debian" ;;
+    5.3/*)   next="none, the upgrade path is complete (minor updates: tkl-upgrade-minor)" ;;
+    *)       next="not on the upgrade path" ;;
+esac
+if [ "$FAILED" -eq 0 ]; then
+    echo "RESULT: no errors. Next: $next"
+else
+    echo "RESULT: ERRORS FOUND, do not go on. Fix them or go back (ROLLBACK in the roadmap)."
+fi
+exit "$FAILED"

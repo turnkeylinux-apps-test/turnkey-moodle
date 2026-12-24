@@ -1,0 +1,294 @@
+#!/bin/bash
+# tkl-upgrade-5-moodle53 by Daniele Lolli (UncleDan) feat. Claude AI - Release 2.0 - 2026-12-24 10-52-57
+#
+# Step 5 of 6: Moodle 4.5 -> 5.3 LTS (on PHP 8.3). From Moodle 5.1 on the virtual
+# host serves the public/ subdirectory.
+#
+# As recommended by Moodle docs (https://docs.moodle.org/en/Upgrading), the new
+# code is never written over the old one: it goes into a NEW directory, named
+# after its version (/var/www/moodle-X.Y.Z), and the Apache virtual host is
+# then moved to it. The old directory is kept, unchanged, as the way back.
+#
+#   tkl-upgrade-5-moodle53 --prepare   site online: clone the latest release tag
+#                      into the new directory, copy config.php, list the
+#                      additional plugins to be added by hand
+#   tkl-upgrade-5-moodle53 --switch    maintenance mode ON (checked, never
+#                      changed): back up database and settings, upgrade the
+#                      database with the new code, move virtual host and cron
+#
+# Order of the steps and checks: /root/UPGRADE-ROADMAP.txt
+# This script does not call the other upgrade scripts and never changes PHP.
+
+set -euo pipefail
+
+SELF=$(basename "$0")
+STEP=step5
+FROM_SERIES=4.5    # installed Moodle series required ("" = any)
+FROM_MIN=4.4       # oldest release accepted by the target series
+TO_SERIES=5.3      # Moodle series to install ("" = the installed one)
+PHP_MIN=8.3        # PHP versions supported by the target series
+PHP_MAX=8.4        # (last supported one)
+
+MOODLE_REPO=https://github.com/moodle/moodle.git
+WWW_ROOT=/var/www
+WORK_DIR=/root/moodle-upgrade
+RELEASE_FILE=/etc/turnkey-moodle-release
+VHOST=/etc/apache2/sites-available/moodle.conf
+CRON_FILE=/etc/cron.d/moodle
+PERMS=/usr/local/bin/tkl-set-moodle-perms
+STATE=$WORK_DIR/$STEP.prepared
+MIN_FREE_MB=3000
+
+ACTION=
+ASSUME_YES=no
+WITHOUT_PLUGINS=no
+PERMS_MODE=--harden
+
+usage() {
+    cat <<EOF
+Usage: $SELF --prepare|--switch [OPTIONS]
+
+  --prepare            get the new code into a new directory (site online)
+  --switch             upgrade and move the site to it (maintenance mode ON)
+
+  -y,  --yes           do not ask for confirmation
+  -sh, --semi-harden   semi-hardened permissions instead of the hardened ones
+                       (allows plugin install from the web interface)
+       --without-plugins
+                       go on even if additional plugins are missing from the
+                       new directory
+  -h,  --help          show this help
+
+See /root/UPGRADE-ROADMAP.txt for the whole upgrade path.
+EOF
+}
+
+info()  { echo "==> $*"; }
+warn()  { echo "WARNING: $*" >&2; }
+fatal() { echo "FATAL: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prepare|--switch) [ -z "$ACTION" ] || fatal "one action at a time"
+                            ACTION=${1#--} ;;
+        -y|--yes)           ASSUME_YES=yes ;;
+        -sh|--semi-harden)  PERMS_MODE=--semi-harden ;;
+        --without-plugins)  WITHOUT_PLUGINS=yes ;;
+        -h|--help)          usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+    shift
+done
+[ -n "$ACTION" ] || { usage >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || fatal "must be run as root"
+
+confirm() {
+    [ "$ASSUME_YES" = yes ] && return 0
+    local answer
+    read -r -p "$1 Continue? [y/N] " answer
+    case "$answer" in [yY]*) ;; *) echo "Aborted."; exit 1 ;; esac
+}
+
+release_get() { sed -n "s/^$1=//p" "$RELEASE_FILE"; }
+
+webroot() {  # Moodle >= 5.1 serves public/, older releases the root itself
+    if [ -f "$1/public/version.php" ]; then echo "$1/public"; else echo "$1"; fi
+}
+
+release_of() {  # 4.5.17
+    sed -nE "s/^\\\$release *= *'([0-9.]+).*/\1/p" "$(webroot "$1")/version.php"
+}
+
+config_get() {
+    sed -nE "s/^\\\$CFG->$1 *= *'(.*)';.*/\1/p" "$OLD_PATH/config.php"
+}
+
+# additional (not standard) plugins of the installed site: component and
+# directory, relative to the web root
+extra_plugins() {
+    (cd /; runuser -u www-data -- php -r '
+        define("CLI_SCRIPT", true);
+        require($argv[1] . "/config.php");
+        foreach (core_plugin_manager::instance()->get_plugins() as $plugins) {
+            foreach ($plugins as $p) {
+                if (!empty($p->rootdir) && !$p->is_standard()) {
+                    echo $p->component, " ",
+                        substr($p->rootdir, strlen($CFG->dirroot) + 1), "\n";
+                }
+            }
+        }' -- "$OLD_PATH")
+}
+
+missing_plugins() {  # additional plugins not found in the new directory
+    local component dir
+    while read -r component dir; do
+        [ -n "$component" ] || continue
+        [ -f "$(webroot "$NEW_PATH")/$dir/version.php" ] || echo "$component $dir"
+    done <<<"$PLUGINS"
+}
+
+# --- installed site and compatibility -----------------------------------------
+[ -r "$RELEASE_FILE" ] || fatal "$RELEASE_FILE not found"
+OLD_PATH=$(release_get MOODLE_PATH)
+DATA_PATH=$(release_get MOODLE_DATA_PATH)
+[ -f "$OLD_PATH/config.php" ] || fatal "no Moodle found in $OLD_PATH"
+[ -d "$DATA_PATH" ] || fatal "Moodle data directory not found: $DATA_PATH"
+OLD_RELEASE=$(release_of "$OLD_PATH")
+OLD_SERIES=$(cut -d. -f1,2 <<<"$OLD_RELEASE")
+PHP_V=$(php -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;')
+info "Installed: Moodle $OLD_RELEASE in $OLD_PATH, PHP $PHP_V"
+
+TO_SERIES=${TO_SERIES:-$OLD_SERIES}
+if [ -n "$FROM_SERIES" ]; then
+    [ "$OLD_SERIES" = "$FROM_SERIES" ] \
+        || fatal "this step is for Moodle $FROM_SERIES: run tkl-upgrade-check to know the next one"
+    dpkg --compare-versions "$OLD_RELEASE" ge "$FROM_MIN" \
+        || fatal "Moodle $TO_SERIES needs Moodle $FROM_MIN or later"
+    if dpkg --compare-versions "$PHP_V" lt "$PHP_MIN" \
+            || dpkg --compare-versions "$PHP_V" gt "$PHP_MAX"; then
+        fatal "Moodle $TO_SERIES needs PHP $PHP_MIN to $PHP_MAX (installed: $PHP_V): run tkl-upgrade-check to know the next step"
+    fi
+fi
+
+umask 022
+mkdir -p "$WORK_DIR"
+chmod 700 "$WORK_DIR"
+
+# === --prepare ================================================================
+if [ "$ACTION" = prepare ]; then
+    NEW_TAG=$(git ls-remote --tags --refs "$MOODLE_REPO" "v$TO_SERIES.*" \
+        | sed -nE 's|^.*refs/tags/(v[0-9]+(\.[0-9]+)+)$|\1|p' | sort -V | tail -n 1)
+    [ -n "$NEW_TAG" ] || fatal "no release tag found for Moodle $TO_SERIES"
+    dpkg --compare-versions "${NEW_TAG#v}" gt "$OLD_RELEASE" \
+        || { info "Moodle $OLD_RELEASE is already the latest $TO_SERIES release"; exit 0; }
+    NEW_PATH=$WWW_ROOT/moodle-${NEW_TAG#v}
+    [ ! -e "$NEW_PATH" ] \
+        || fatal "$NEW_PATH already exists: go on with --switch, or delete it and repeat --prepare"
+    free_mb=$(df -Pm "$WWW_ROOT" | awk 'NR==2 {print $4}')
+    [ "$free_mb" -ge "$MIN_FREE_MB" ] \
+        || fatal "only $free_mb MB free in $WWW_ROOT: $MIN_FREE_MB MB needed"
+
+    changed=$(git -C "$OLD_PATH" -c core.fileMode=false status --porcelain --untracked-files=no)
+    if [ -n "$changed" ]; then
+        warn "core files changed by hand in $OLD_PATH: NOT carried to the new code"
+        echo "$changed" >&2
+    fi
+    PLUGINS=$(extra_plugins)
+
+    confirm "Moodle $NEW_TAG will be downloaded into $NEW_PATH (the site is not touched)."
+
+    trap 'warn "failed: removing the incomplete $NEW_PATH"; rm -rf "$NEW_PATH"' ERR
+    info "Cloning $NEW_TAG into $NEW_PATH"
+    git clone -c advice.detachedHead=false -b "$NEW_TAG" "$MOODLE_REPO" "$NEW_PATH"
+    # permissions are managed by tkl-set-moodle-perms
+    git -C "$NEW_PATH" config core.fileMode false
+    [ "$(git -C "$NEW_PATH" rev-parse HEAD)" \
+        = "$(git -C "$NEW_PATH" rev-parse "refs/tags/$NEW_TAG^{commit}")" ]
+    if [ -f "$NEW_PATH/public/version.php" ]; then
+        # Composer dependencies, as per Moodle docs (Moodle >= 5.1)
+        if ! command -v composer >/dev/null; then
+            info "Installing Composer"
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y composer
+        fi
+        (cd "$NEW_PATH"; COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev \
+            --classmap-authoritative --no-interaction --no-progress --no-cache)
+    fi
+    install -o root -g www-data -m 0640 "$OLD_PATH/config.php" "$NEW_PATH/config.php"
+    trap - ERR
+
+    cat > "$STATE" <<EOF
+OLD_PATH=$OLD_PATH
+NEW_PATH=$NEW_PATH
+NEW_TAG=$NEW_TAG
+EOF
+    info "Ready: Moodle $NEW_TAG in $NEW_PATH"
+    if [ -n "$PLUGINS" ]; then
+        echo
+        echo "Additional plugins of this site. Install the version for Moodle $TO_SERIES of"
+        echo "each one in $(webroot "$NEW_PATH")/, same directory:"
+        sed 's/^/  - /' <<<"$PLUGINS"
+        echo
+    else
+        info "No additional plugins to install"
+    fi
+    info "Next: maintenance mode ON, then $SELF --switch"
+    exit 0
+fi
+
+# === --switch =================================================================
+[ -r "$STATE" ] || fatal "run $SELF --prepare first"
+[ "$(sed -n 's/^OLD_PATH=//p' "$STATE")" = "$OLD_PATH" ] \
+    || fatal "$STATE is for another installation: run $SELF --prepare again"
+NEW_PATH=$(sed -n 's/^NEW_PATH=//p' "$STATE")
+NEW_TAG=$(sed -n 's/^NEW_TAG=//p' "$STATE")
+[ -d "$NEW_PATH/.git" ] || fatal "$NEW_PATH not found: run $SELF --prepare again"
+[ "$(release_of "$NEW_PATH")" = "${NEW_TAG#v}" ] || fatal "$NEW_PATH is not Moodle $NEW_TAG"
+OLD_WEB=$(webroot "$OLD_PATH")
+NEW_WEB=$(webroot "$NEW_PATH")
+grep -q "$OLD_WEB/" "$VHOST" || fatal "$VHOST does not serve $OLD_WEB"
+grep -q "$OLD_PATH/admin/" "$CRON_FILE" || fatal "$CRON_FILE does not use $OLD_PATH"
+
+[ -f "$DATA_PATH/climaintenance.html" ] \
+    || fatal "maintenance mode is OFF: enable it first with
+  runuser -u www-data -- php $OLD_PATH/admin/cli/maintenance.php --enable"
+
+PLUGINS=$(extra_plugins)
+MISSING=$(missing_plugins)
+if [ -n "$MISSING" ]; then
+    warn "additional plugins missing from $NEW_WEB:"
+    sed 's/^/  - /' <<<"$MISSING" >&2
+    [ "$WITHOUT_PLUGINS" = yes ] \
+        || fatal "install them, or use --without-plugins to go on without"
+fi
+
+confirm "The database will be upgraded to Moodle $NEW_TAG and the site moved to $NEW_PATH."
+
+# a cron started before the maintenance mode may still be running
+for ((i = 0; i < 60; i++)); do
+    pgrep -u www-data -f 'admin/cli/cron\.php' >/dev/null || break
+    [ "$i" -gt 0 ] || info "Waiting for the running cron to end (up to 5 minutes)"
+    sleep 5
+done
+! pgrep -u www-data -f 'admin/cli/cron\.php' >/dev/null || fatal "cron is still running: try again later"
+
+# --- 1. backup: database and settings
+BACKUP=$WORK_DIR/$STEP-$(date +%Y%m%d-%H%M%S)
+mkdir -m 700 "$BACKUP"
+info "Backup in $BACKUP"
+mariadb-dump --skip-ssl --single-transaction --default-character-set=utf8mb4 \
+    "$(config_get dbname)" > "$BACKUP/moodle.sql"
+tail -n 1 "$BACKUP/moodle.sql" | grep -q 'Dump completed' || fatal "incomplete database dump"
+cp -p "$VHOST" "$BACKUP/vhost"
+cp -p "$CRON_FILE" "$BACKUP/cron"
+cp -p "$RELEASE_FILE" "$BACKUP/release"
+cp -p "$PERMS" "$BACKUP/perms"
+
+# --- 2. new code: current config.php, permissions, database upgrade
+trap 'echo "FATAL: upgrade failed, the site still points to $OLD_PATH." >&2
+      echo "Go back with the ROLLBACK section of /root/UPGRADE-ROADMAP.txt," >&2
+      echo "backup directory: $BACKUP" >&2' ERR
+install -o root -g www-data -m 0640 "$OLD_PATH/config.php" "$NEW_PATH/config.php"
+"$PERMS" "$PERMS_MODE" -mp "$NEW_PATH" -md "$DATA_PATH"
+info "Upgrading the database to $NEW_TAG"
+(cd /; runuser -u www-data -- php "$NEW_PATH/admin/cli/upgrade.php" --non-interactive)
+
+# --- 3. move the site: virtual host, cron, default path of the permissions script
+info "Moving virtual host and cron to $NEW_PATH"
+sed -i "s|$OLD_WEB/|$NEW_WEB/|g" "$VHOST"
+sed -i "s|$OLD_PATH/|$NEW_PATH/|g" "$CRON_FILE"
+sed -i "s|^MOODLE_DIR=\"[^\"]*\"|MOODLE_DIR=\"$NEW_PATH\"|" "$PERMS"
+sed -i -e "s|^MOODLE_PATH=.*|MOODLE_PATH=$NEW_PATH|" \
+       -e "s|^MOODLE_BRANCH=.*|MOODLE_BRANCH=$(printf 'MOODLE_%d%02d_STABLE' "${TO_SERIES%.*}" "${TO_SERIES#*.}")|" \
+       -e "s|^MOODLE_TAG=.*|MOODLE_TAG=$NEW_TAG|" \
+       -e "s|^MOODLE_VERSION=.*|MOODLE_VERSION=$TO_SERIES|" \
+       -e "s|^MOODLE_COMMIT=.*|MOODLE_COMMIT=$(git -C "$NEW_PATH" rev-parse HEAD)|" \
+       "$RELEASE_FILE"
+apache2ctl configtest
+systemctl restart apache2
+trap - ERR
+rm -f "$STATE"
+
+info "Done: Moodle $OLD_RELEASE -> ${NEW_TAG#v}, now served from $NEW_WEB"
+info "Old code kept in $OLD_PATH, backup in $BACKUP"
+info "Next: maintenance mode OFF, then tkl-upgrade-check"

@@ -1,0 +1,209 @@
+#!/bin/bash
+# tkl-upgrade-2-php81 by Daniele Lolli (UncleDan) feat. Claude AI - Release 2.0 - 2026-12-24 10-52-57
+#
+# Step 2 of 6: PHP 7.4 -> PHP 8.1, both from sury.org (Moodle 4.1).
+#
+#  - install the new equivalent of every installed PHP package
+#  - move Apache (mod_php) and the PHP CLI to the new PHP version
+#  - carry over the TurnKey php.ini settings (memory, upload, input vars...)
+#  - purge every other PHP version
+#
+# It stops if the installed Moodle does not support the new PHP version.
+# Maintenance mode must be ON (checked, never changed).
+#
+# Order of the steps and checks: /root/UPGRADE-ROADMAP.txt
+# This script does not call the other upgrade scripts and never changes Moodle.
+
+set -euo pipefail
+
+SELF=$(basename "$0")
+FROM=7.4
+TO=8.1             # "debian" = default PHP version of the Debian release
+MOODLE_MIN=401     # Moodle branches supporting the new PHP version
+MOODLE_MAX=405
+
+RELEASE_FILE=/etc/turnkey-moodle-release
+SURY_PREF=/etc/apt/preferences.d/php-sury.pref
+SURY_SOURCES=/etc/apt/sources.list.d/php.sources
+SURY_LIST=/etc/apt/sources.list.d/php.list
+INI_KEYS=(memory_limit post_max_size upload_max_filesize max_execution_time
+          max_input_vars opcache.interned_strings_buffer opcache.revalidate_freq)
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
+ASSUME_YES=no
+
+usage() {
+    cat <<EOF
+Usage: $SELF [-y|--yes] [-h|--help]
+
+Switch this appliance from PHP $FROM to PHP $TO and purge every other PHP
+version. Maintenance mode must be ON.
+
+  -y, --yes    do not ask for confirmation
+  -h, --help   show this help
+
+See /root/UPGRADE-ROADMAP.txt for the whole upgrade path.
+EOF
+}
+
+info()  { echo "==> $*"; }
+warn()  { echo "WARNING: $*" >&2; }
+fatal() { echo "FATAL: $*" >&2; exit 1; }
+
+pkg_installed() {
+    [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null)" = "ii " ]
+}
+
+candidate() { apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ {print $2}'; }
+
+# --- php.ini helpers (same logic as TurnKey common conf/php) ------------------
+ini_get() {
+    sed -n "s/^[[:space:]]*${2//./\\.}[[:space:]]*=[[:space:]]*\([^[:space:];]*\).*/\1/p" \
+        "$1" | tail -n1
+}
+
+ini_set() {
+    local file=$1 key=$2 val=$3 re=${2//./\\.}
+    if grep -Eq "^;?[[:space:]]*${re}[[:space:]]*=" "$file"; then
+        sed -i -E "s|^;?[[:space:]]*${re}[[:space:]]*=.*|$key = $val|" "$file"
+    else
+        echo "$key = $val" >> "$file"
+    fi
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -y|--yes)  ASSUME_YES=yes ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+    shift
+done
+
+[ "$(id -u)" -eq 0 ] || fatal "must be run as root"
+pkg_installed "php$FROM-cli" && pkg_installed "libapache2-mod-php$FROM" \
+    || fatal "PHP $FROM is not installed: run tkl-upgrade-check to know the next step"
+[ -f "$SURY_PREF" ] || fatal "$SURY_PREF not found: sury.org is not configured"
+[ -f "$SURY_SOURCES" ] || [ -f "$SURY_LIST" ] || fatal "sury.org apt source not found"
+
+# --- Moodle: compatibility and maintenance mode -------------------------------
+[ -r "$RELEASE_FILE" ] || fatal "$RELEASE_FILE not found"
+MOODLE_PATH=$(sed -n 's/^MOODLE_PATH=//p' "$RELEASE_FILE")
+DATA_PATH=$(sed -n 's/^MOODLE_DATA_PATH=//p' "$RELEASE_FILE")
+VERSION_PHP=$MOODLE_PATH/version.php
+[ -f "$MOODLE_PATH/public/version.php" ] && VERSION_PHP=$MOODLE_PATH/public/version.php
+BRANCH=$(sed -nE "s/^\\\$branch *= *'([0-9]+)'.*/\1/p" "$VERSION_PHP")
+[ -n "$BRANCH" ] || fatal "no Moodle found in $MOODLE_PATH"
+info "Moodle branch $BRANCH in $MOODLE_PATH, PHP $FROM -> $TO"
+if [ "$BRANCH" -lt "$MOODLE_MIN" ] || [ "$BRANCH" -gt "$MOODLE_MAX" ]; then
+    fatal "the installed Moodle does not support the new PHP: run tkl-upgrade-check to know the next step"
+fi
+[ -f "$DATA_PATH/climaintenance.html" ] \
+    || fatal "maintenance mode is OFF: enable it first with
+  runuser -u www-data -- php $MOODLE_PATH/admin/cli/maintenance.php --enable"
+
+if [ "$ASSUME_YES" != yes ]; then
+    echo "This will switch PHP $FROM -> $TO and PURGE every other PHP version."
+    read -r -p "Continue? [y/N] " answer
+    case "$answer" in [yY]*) ;; *) echo "Aborted."; exit 1 ;; esac
+fi
+
+# a cron started before the maintenance mode may still be running
+for ((i = 0; i < 60; i++)); do
+    pgrep -u www-data -f 'admin/cli/cron\.php' >/dev/null || break
+    [ "$i" -gt 0 ] || info "Waiting for the running cron to end (up to 5 minutes)"
+    sleep 5
+done
+! pgrep -u www-data -f 'admin/cli/cron\.php' >/dev/null || fatal "cron is still running: try again later"
+
+# 1. remember the php.ini settings of every SAPI
+declare -A INI
+for f in /etc/php/"$FROM"/*/php.ini; do
+    [ -f "$f" ] || continue
+    sapi=$(basename "$(dirname "$f")")
+    for k in "${INI_KEYS[@]}"; do
+        v=$(ini_get "$f" "$k")
+        if [ -n "$v" ]; then INI["$sapi:$k"]=$v; fi
+    done
+done
+
+# 2. pin PHP $TO (instead of $FROM) to sury.org
+info "Pinning PHP $TO packages to sury.org"
+sed -i -e "s/^Package: php${FROM//./\\.}-\*$/Package: php$TO-*/" \
+       -e "s/^Package: libapache2-mod-php${FROM//./\\.}$/Package: libapache2-mod-php$TO/" \
+       "$SURY_PREF"
+grep -q "^Package: php$TO-\*$" "$SURY_PREF" || fatal "could not update $SURY_PREF"
+apt-get update
+
+# 3. install the equivalent of every installed PHP $FROM package
+NEW=()
+SKIPPED=()
+while read -r pkg; do
+    new=${pkg/php$FROM/php$TO}
+    cand=$(candidate "$new")
+    if [ -n "$cand" ] && [ "$cand" != "(none)" ]; then
+        NEW+=("$new")
+    elif [[ "$pkg" != *-json ]]; then    # built into PHP from 8.0 on
+        SKIPPED+=("$pkg")
+    fi
+done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
+             "php$FROM" "php$FROM-*" "libapache2-mod-php$FROM" 2>/dev/null \
+         | awk '$1=="ii" {print $2}')
+[[ " ${NEW[*]} " == *" libapache2-mod-php$TO "* ]] || fatal "PHP $TO packages not available"
+info "Installing: ${NEW[*]}"
+apt-get install "${APT_OPTS[@]}" "${NEW[@]}"
+[ ${#SKIPPED[@]} -eq 0 ] || warn "no PHP $TO equivalent (skipped): ${SKIPPED[*]}"
+
+# 4. Apache and CLI to PHP $TO
+info "Switching Apache and CLI to PHP $TO"
+a2dismod -q "php$FROM" 2>/dev/null || true
+a2enmod -q "php$TO"
+for alt in php phar phar.phar; do
+    if update-alternatives --list "$alt" 2>/dev/null | grep -q "/$alt$TO$"; then
+        update-alternatives --set "$alt" "/usr/bin/$alt$TO"
+    fi
+done
+
+# 5. carry over the php.ini settings
+for f in /etc/php/"$TO"/*/php.ini; do
+    [ -f "$f" ] || continue
+    sapi=$(basename "$(dirname "$f")")
+    for k in "${INI_KEYS[@]}"; do
+        if [ -n "${INI[$sapi:$k]:-}" ]; then
+            ini_set "$f" "$k" "${INI[$sapi:$k]}"
+        fi
+    done
+done
+
+# 6. purge every other PHP version (only PHP packages may be removed)
+mapfile -t PURGE < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' \
+                         'php[0-9]*' 'libapache2-mod-php[0-9]*' 2>/dev/null \
+    | awk '$1 ~ /^(ii|rc)$/ {print $2}' \
+    | grep -E '^(php[0-9]+\.[0-9]+(-.*)?|libapache2-mod-php[0-9]+\.[0-9]+)$' \
+    | grep -vE "^(php|libapache2-mod-php)${TO//./\\.}(-|$)" || true)
+if [ ${#PURGE[@]} -gt 0 ]; then
+    others=$(apt-get -s purge "${PURGE[@]}" \
+        | awk '/^(Purg|Remv) / {print $2}' \
+        | grep -vE '^(php|libapache2-mod-php)' || true)
+    [ -z "$others" ] || fatal "PHP $TO is active, but nothing was purged: it would also remove $others"
+    info "Purging: ${PURGE[*]}"
+    apt-get purge "${APT_OPTS[@]}" "${PURGE[@]}"
+fi
+
+# Webmin PHP configuration paths (as TurnKey common conf/php)
+WEBMIN_PHP_CONF=/etc/webmin/phpini/config
+if [ -f "$WEBMIN_PHP_CONF" ]; then
+    CLI_INI=$(php -i | sed -n '\|Loaded Configuration File|s|^.*=> ||p')
+    TAB=$(printf '\t')
+    cat > "$WEBMIN_PHP_CONF" <<EOF
+php_ini=${CLI_INI/cli/apache2}=Configuration for mod_php${TAB}\
+${CLI_INI/cli/cgi}=Configuration for scripts run via CGI${TAB}\
+${CLI_INI}=Configuration for command-line scripts
+EOF
+fi
+
+apache2ctl configtest
+systemctl restart apache2
+info "Done: PHP $(php -r 'echo PHP_VERSION;') is now the only PHP version"
+info "Next: maintenance mode OFF, then tkl-upgrade-check"
