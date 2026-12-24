@@ -6,6 +6,13 @@ turnkey-moodle405-beta-19.1.1 (1) turnkey; urgency=low
 
   * Aligned with the official TurnKey Moodle 19.1.1.
 
+  * Include and enable mod_security2 and mod_evasive in Apache, as in the default
+    TurnKey lamp plan (the lampXX plans for other PHP versions lack them).
+
+  * Generate the system locales en_AU, en_GB, en_US, fr_BE, fr_FR and it_IT:
+    fixes "Your server does not seem to fully support the following languages"
+    for the English, French and Italian language packs.
+
   * Install Moodle 4.0.5 from its official release tag (v4.0.5, pinned): starting
     point of the upgrade path 4.0.5 -> 4.1 -> 4.5 -> 5.3. Install from the
     MOODLE_400_STABLE branch is kept as a comment in conf.d/main. See Moodle docs
