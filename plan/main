@@ -1,6 +1,9 @@
 #include <turnkey/base>
 #include <turnkey/lamp74>
 
+libapache2-mod-evasive      /* in the lamp plan, missing from lampXX ones */
+libapache2-mod-security2    /* in the lamp plan, missing from lampXX ones */
+
 python3-bcrypt      /* Moodle inithook to set admin password */
 
 libdbd-mysql-perl   /* moodle dep */
